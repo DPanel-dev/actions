@@ -131,7 +131,14 @@ jobs:
           printf '::add-mask::%s\n' "${host//%/%25}" "${username//%/%25}" "${password//%/%25}"
           umask 077
           temp=$(mktemp -d)
-          trap 'ssh -S "$temp/socket" -O exit gateway-proxy 2>/dev/null || true; rm -rf -- "$temp"' EXIT
+          cleanup() {
+            if [[ -n "${monitor_pid:-}" ]]; then
+              kill "$monitor_pid" 2>/dev/null || true
+            fi
+            ssh -S "$temp/socket" -O exit gateway-proxy 2>/dev/null || true
+            rm -rf -- "$temp"
+          }
+          trap cleanup EXIT
           SSHPASS="$password" sshpass -e ssh -fNT -M -S "$temp/socket" -D 127.0.0.1:1080 \
             -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 \
             -o StrictHostKeyChecking=accept-new \
@@ -142,6 +149,33 @@ jobs:
           unset NO_PROXY no_proxy
           printf '%s' "$ZPK_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
             --username "$ZPK_USERNAME" --password-stdin zpk.w7.cc
+
+          # Sample acknowledged TCP bytes on the outbound SSH connection only.
+          monitor_upload() {
+            local master pid bytes previous start last now
+            master=$(ssh -S "$temp/socket" -O check gateway-proxy 2>&1) || return 1
+            [[ "$master" =~ pid=([0-9]+) ]] || return 1
+            pid=${BASH_REMATCH[1]}
+            while true; do
+              bytes=$(ss -HtinOp state established "( dport = :$port )" |
+                awk -v pid="pid=$pid," 'index($0, pid) {
+                  for (i=1; i<=NF; i++) if ($i ~ /^bytes_acked:/) { sub(/^bytes_acked:/, "", $i); print $i; exit }
+                }') || return 1
+              [[ "$bytes" =~ ^[0-9]+$ ]] || return 1
+              now=$SECONDS
+              if [[ -n "${previous:-}" ]] && (( now > last )); then
+                awk -v delta="$((bytes-previous))" -v seconds="$((now-last))" -v total="$((bytes-start))" \
+                  'BEGIN { printf "SSH upload: %.2f MiB/s | %.2f MiB acknowledged\n", delta/1048576/seconds, total/1048576 }'
+              else
+                start=$bytes
+              fi
+              previous=$bytes
+              last=$now
+              sleep 5
+            done
+          }
+          (monitor_upload || echo '::warning::SSH upload speed is unavailable') &
+          monitor_pid=$!
           IFS=, read -ra tags <<< "$IMAGE_TAGS"
           for tag in "${tags[@]}"; do
             skopeo copy --all --preserve-digests --retry-times 3 \

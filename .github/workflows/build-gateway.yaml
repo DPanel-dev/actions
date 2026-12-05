@@ -16,7 +16,7 @@ on:
 permissions: {}
 
 env:
-  IMAGE: dpanel/gateway
+  IMAGE: zpk.w7.cc/dpanel/gateway
   SOURCE_TAG: ${{ inputs.tag }}
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
 
@@ -83,20 +83,13 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Build and publish image
-        id: build
+      - name: Build local OCI image
         uses: docker/build-push-action@v6
         with:
           context: ./gateway
           file: ./gateway/docker/Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/gateway-oci
           build-args: |
             GATEWAY_VERSION=${{ steps.meta.outputs.version }}
             GATEWAY_RELEASE=${{ steps.meta.outputs.release }}
@@ -104,27 +97,55 @@ jobs:
             manifest-descriptor:com.dpanel.version=${{ steps.meta.outputs.version }}
             manifest-descriptor:com.dpanel.release=${{ steps.meta.outputs.release }}
 
-      - name: Login to ZPK
-        uses: docker/login-action@v3
-        with:
-          registry: zpk.w7.cc
-          username: ${{ secrets.ZPK_USERNAME }}
-          password: ${{ secrets.ZPK_PASSWORD }}
+      - name: Install sync tools
+        run: sudo apt-get update && sudo apt-get install -y skopeo sshpass
 
-      - name: Install Skopeo
-        run: sudo apt-get update && sudo apt-get install -y skopeo
-
-      - name: Sync release tags to ZPK
+      - name: Push release tags to ZPK via the SSH proxy
         shell: bash
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          SSH_PROXY: ${{ secrets.PROXY_SSH_ADDRESS }}
+          ZPK_USERNAME: ${{ secrets.ZPK_USERNAME }}
+          ZPK_PASSWORD: ${{ secrets.ZPK_PASSWORD }}
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
+          set -euo pipefail
+          # Split at the last @ and first credential colon to preserve punctuation in the password.
+          credentials=${SSH_PROXY%@*}
+          endpoint=${SSH_PROXY##*@}
+          username=${credentials%%:*}
+          password=${credentials#*:}
+          if [[ "$SSH_PROXY" == *$'\n'* || "$SSH_PROXY" == *$'\r'* || "$SSH_PROXY" != *@* ||
+                "$credentials" != *:* || -z "$username" || -z "$password" ||
+                ! "$endpoint" =~ ^(\[[[:xdigit:]:.]+\]|[a-zA-Z0-9][a-zA-Z0-9.-]*):([0-9]{1,5})$ ]]; then
+            echo 'Expected PROXY_SSH_ADDRESS in username:password@host:port format' >&2
+            exit 1
+          fi
+          host=${BASH_REMATCH[1]}
+          host=${host#\[}
+          host=${host%\]}
+          port=$((10#${BASH_REMATCH[2]}))
+          if (( port < 1 || port > 65535 )); then
+            echo 'Invalid SSH port' >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "${host//%/%25}" "${username//%/%25}" "${password//%/%25}"
+          umask 077
+          temp=$(mktemp -d)
+          trap 'ssh -S "$temp/socket" -O exit gateway-proxy 2>/dev/null || true; rm -rf -- "$temp"' EXIT
+          SSHPASS="$password" sshpass -e ssh -fNT -M -S "$temp/socket" -D 127.0.0.1:1080 \
+            -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 \
+            -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$temp/known_hosts" -o PreferredAuthentications=password \
+            -p "$port" -l "$username" -- "$host"
+
+          export HTTPS_PROXY=socks5://127.0.0.1:1080 HTTP_PROXY=socks5://127.0.0.1:1080
+          unset NO_PROXY no_proxy
+          printf '%s' "$ZPK_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
+            --username "$ZPK_USERNAME" --password-stdin zpk.w7.cc
           IFS=, read -ra tags <<< "$IMAGE_TAGS"
           for tag in "${tags[@]}"; do
             skopeo copy --all --preserve-digests --retry-times 3 \
-              --authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
-              "docker://docker.io/$IMAGE@$DIGEST" "docker://zpk.w7.cc/$tag"
+              --authfile "$temp/auth.json" "oci:$RUNNER_TEMP/gateway-oci" "docker://$tag"
           done
 
       - name: Create gateway release

@@ -97,89 +97,40 @@ jobs:
             manifest-descriptor:com.dpanel.version=${{ steps.meta.outputs.version }}
             manifest-descriptor:com.dpanel.release=${{ steps.meta.outputs.release }}
 
-      - name: Install sync tools
-        run: sudo apt-get update && sudo apt-get install -y skopeo sshpass
+      - name: Install Skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
 
-      - name: Push release tags to ZPK via the SSH proxy
+      - name: Push release tags via the ZPK CDN and verify at origin
         shell: bash
         env:
-          SSH_PROXY: ${{ secrets.PROXY_SSH_ADDRESS }}
+          ZPK_CDN_HOST: zpk.dpanel.cc
           ZPK_USERNAME: ${{ secrets.ZPK_USERNAME }}
           ZPK_PASSWORD: ${{ secrets.ZPK_PASSWORD }}
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          # Split at the last @ and first credential colon to preserve punctuation in the password.
-          credentials=${SSH_PROXY%@*}
-          endpoint=${SSH_PROXY##*@}
-          username=${credentials%%:*}
-          password=${credentials#*:}
-          if [[ "$SSH_PROXY" == *$'\n'* || "$SSH_PROXY" == *$'\r'* || "$SSH_PROXY" != *@* ||
-                "$credentials" != *:* || -z "$username" || -z "$password" ||
-                ! "$endpoint" =~ ^(\[[[:xdigit:]:.]+\]|[a-zA-Z0-9][a-zA-Z0-9.-]*):([0-9]{1,5})$ ]]; then
-            echo 'Expected PROXY_SSH_ADDRESS in username:password@host:port format' >&2
-            exit 1
-          fi
-          host=${BASH_REMATCH[1]}
-          host=${host#\[}
-          host=${host%\]}
-          port=$((10#${BASH_REMATCH[2]}))
-          if (( port < 1 || port > 65535 )); then
-            echo 'Invalid SSH port' >&2
-            exit 1
-          fi
-          printf '::add-mask::%s\n' "${host//%/%25}" "${username//%/%25}" "${password//%/%25}"
           umask 077
           temp=$(mktemp -d)
-          cleanup() {
-            if [[ -n "${monitor_pid:-}" ]]; then
-              kill "$monitor_pid" 2>/dev/null || true
-            fi
-            ssh -S "$temp/socket" -O exit gateway-proxy 2>/dev/null || true
-            rm -rf -- "$temp"
-          }
-          trap cleanup EXIT
-          SSHPASS="$password" sshpass -e ssh -fNT -M -S "$temp/socket" -D 127.0.0.1:1080 \
-            -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 \
-            -o StrictHostKeyChecking=accept-new \
-            -o UserKnownHostsFile="$temp/known_hosts" -o PreferredAuthentications=password \
-            -p "$port" -l "$username" -- "$host"
-
-          export HTTPS_PROXY=socks5://127.0.0.1:1080 HTTP_PROXY=socks5://127.0.0.1:1080
-          unset NO_PROXY no_proxy
-          printf '%s' "$ZPK_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
-            --username "$ZPK_USERNAME" --password-stdin zpk.w7.cc
-
-          # Sample acknowledged TCP bytes on the outbound SSH connection only.
-          monitor_upload() {
-            local master pid bytes previous start last now
-            master=$(ssh -S "$temp/socket" -O check gateway-proxy 2>&1) || return 1
-            [[ "$master" =~ pid=([0-9]+) ]] || return 1
-            pid=${BASH_REMATCH[1]}
-            while true; do
-              bytes=$(ss -HtinOp state established "( dport = :$port )" |
-                awk -v pid="pid=$pid," 'index($0, pid) {
-                  for (i=1; i<=NF; i++) if ($i ~ /^bytes_acked:/) { sub(/^bytes_acked:/, "", $i); print $i; exit }
-                }') || return 1
-              [[ "$bytes" =~ ^[0-9]+$ ]] || return 1
-              now=$SECONDS
-              if [[ -n "${previous:-}" ]] && (( now > last )); then
-                awk -v delta="$((bytes-previous))" -v seconds="$((now-last))" -v total="$((bytes-start))" \
-                  'BEGIN { printf "SSH upload: %.2f MiB/s | %.2f MiB acknowledged\n", delta/1048576/seconds, total/1048576 }'
-              else
-                start=$bytes
-              fi
-              previous=$bytes
-              last=$now
-              sleep 5
-            done
-          }
-          (monitor_upload || echo '::warning::SSH upload speed is unavailable') &
-          monitor_pid=$!
+          trap 'rm -rf -- "$temp"' EXIT
+          for registry in "$ZPK_CDN_HOST" "${IMAGE%%/*}"; do
+            printf '%s' "$ZPK_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
+              --username "$ZPK_USERNAME" --password-stdin "$registry"
+          done
           IFS=, read -ra tags <<< "$IMAGE_TAGS"
           for tag in "${tags[@]}"; do
+            cdn_ref="docker://$ZPK_CDN_HOST/${tag#*/}"
             skopeo copy --all --preserve-digests --retry-times 3 \
-              --authfile "$temp/auth.json" "oci:$RUNNER_TEMP/gateway-oci" "docker://$tag"
+              --authfile "$temp/auth.json" --digestfile "$temp/pushed.digest" \
+              "oci:$RUNNER_TEMP/gateway-oci" "$cdn_ref"
+            skopeo inspect --raw --retry-times 3 --authfile "$temp/auth.json" \
+              "docker://$tag" > "$temp/manifest.json"
+            digest=$(skopeo manifest-digest "$temp/manifest.json")
+            pushed_digest=$(cat "$temp/pushed.digest")
+            if [[ "$digest" != "$pushed_digest" ]]; then
+              echo "Digest mismatch for $tag: pushed $pushed_digest via $ZPK_CDN_HOST, read $digest from origin" >&2
+              exit 1
+            fi
+            echo "Verified $tag at $digest"
           done
 
       - name: Create gateway release

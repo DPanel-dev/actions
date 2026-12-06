@@ -111,17 +111,53 @@ jobs:
           set -euo pipefail
           umask 077
           temp=$(mktemp -d)
-          trap 'rm -rf -- "$temp"' EXIT
+          cleanup() {
+            if [[ -n "${monitor_pid:-}" ]]; then
+              kill "$monitor_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$temp"
+          }
+          trap cleanup EXIT
           for registry in "$ZPK_CDN_HOST" "${IMAGE%%/*}"; do
             printf '%s' "$ZPK_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
               --username "$ZPK_USERNAME" --password-stdin "$registry"
           done
+          interface=$(ip -o route show default | awk 'NR == 1 {for (i=1; i<NF; i++) if ($i == "dev") print $(i+1)}') || interface=
+          tx_counter="/sys/class/net/$interface/statistics/tx_bytes"
+          report_rate() {
+            awk -v tag="$tag" -v period="$1" -v bytes="$2" -v start="$3" -v end="$4" \
+              'BEGIN { if (end > start) printf "%s | Runner outbound (%s): %.2f MiB/s\n", tag, period, bytes / 1048576 / (end - start) }'
+          }
           IFS=, read -ra tags <<< "$IMAGE_TAGS"
           for tag in "${tags[@]}"; do
             cdn_ref="docker://$ZPK_CDN_HOST/${tag#*/}"
+            if [[ -r "$tx_counter" ]]; then
+              start_bytes=$(<"$tx_counter")
+              start_time=$EPOCHREALTIME
+              (
+                previous_bytes=$start_bytes
+                previous_time=$start_time
+                while sleep 5; do
+                  current_bytes=$(<"$tx_counter")
+                  current_time=$EPOCHREALTIME
+                  report_rate interval "$((current_bytes - previous_bytes))" "$previous_time" "$current_time"
+                  previous_bytes=$current_bytes
+                  previous_time=$current_time
+                done
+              ) &
+              monitor_pid=$!
+            else
+              echo "::warning::Upload speed unavailable: cannot read runner network counters"
+            fi
             skopeo copy --all --preserve-digests --retry-times 3 \
               --authfile "$temp/auth.json" --digestfile "$temp/pushed.digest" \
               "oci:$RUNNER_TEMP/gateway-oci" "$cdn_ref"
+            if [[ -n "${monitor_pid:-}" ]]; then
+              kill "$monitor_pid" 2>/dev/null || true
+              wait "$monitor_pid" 2>/dev/null || true
+              unset monitor_pid
+              report_rate average "$(( $(<"$tx_counter") - start_bytes ))" "$start_time" "$EPOCHREALTIME"
+            fi
             skopeo inspect --raw --retry-times 3 --authfile "$temp/auth.json" \
               "docker://$tag" > "$temp/manifest.json"
             digest=$(skopeo manifest-digest "$temp/manifest.json")

@@ -56,6 +56,17 @@ jobs:
           go-version-file: adapter/go.mod
           cache: false
 
+      - name: 从 FnFarms 标签设置 FPK 版本
+        run: |
+          if [[ ! "$SOURCE_TAG" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)([.-]([0-9]+))?$ ]]; then
+            echo "::error::需要版本标签，例如 v1.0.2 或 v1.0.2-3"
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}${BASH_REMATCH[3]:+-${BASH_REMATCH[3]}}"
+          # BuildFpk.mjs 从 package.json 读取包内版本和文件名，仅修改本次检出的副本。
+          npm pkg set "version=$version"
+          echo "FPK_VERSION=$version" >> "$GITHUB_ENV"
+
       - name: 安装依赖并测试
         run: |
           npm ci
@@ -85,9 +96,8 @@ jobs:
           umask 022
 
           npm run build:fpk:release -- --key "$cert_dir/developer.key" --cert "$cert_dir/developer.crt"
-          version=$(node -p "require('./package.json').version")
           app_name=$(awk -F '[[:space:]]*=[[:space:]]*' '$1 == "appname" {print $2}' fpk/manifest)
-          file="output/$app_name-$version-all.fpk"
+          file="output/$app_name-$FPK_VERSION-all.fpk"
           test -s "$file"
           echo "file=$file" >> "$GITHUB_OUTPUT"
 

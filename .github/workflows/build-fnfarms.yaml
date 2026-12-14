@@ -1,0 +1,109 @@
+name: build_fnfarms
+run-name: Build FnFarms ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: FnFarms 推送的标签名
+        required: true
+        type: string
+      sha:
+        description: 标签推送时的提交 SHA
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: build-fnfarms-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: DPanel-dev/FnFarms
+  SOURCE_TAG: ${{ inputs.tag }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出 FnFarms 标签
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: refs/tags/${{ inputs.tag }}
+          token: ${{ secrets.MY_GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: 核对触发构建的提交
+        id: source
+        env:
+          EXPECTED_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+            echo "::error::FnFarms 标签与触发构建的提交不一致"
+            exit 1
+          fi
+          tag_object=$(git rev-parse "refs/tags/$SOURCE_TAG")
+          echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: adapter/go.mod
+          cache: false
+
+      - name: 安装依赖并测试
+        run: |
+          npm ci
+          npm test
+          npm run test:adapter
+
+      - name: 下载 fnpack
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/fnpack" \
+            https://github.com/DPanel-dev/actions/releases/download/build-toolchain/amd64-linux-fnpack
+          chmod +x "$RUNNER_TEMP/fnpack"
+
+      - name: 构建双架构签名 FPK
+        id: package
+        env:
+          FNPACK_BINARY: ${{ runner.temp }}/fnpack
+          FNNAS_DEV_KEY: ${{ secrets.FNNAS_DEV_KEY }}
+          FNNAS_DEV_SCR: ${{ secrets.FNNAS_DEV_SCR }}
+        run: |
+          : "${FNNAS_DEV_KEY:?Missing FNNAS_DEV_KEY}" "${FNNAS_DEV_SCR:?Missing FNNAS_DEV_SCR}"
+          umask 077
+          cert_dir=$(mktemp -d "$RUNNER_TEMP/fnpack-signing.XXXXXX")
+          trap 'rm -rf -- "$cert_dir"' EXIT
+          printf '%s\n' "$FNNAS_DEV_KEY" > "$cert_dir/developer.key"
+          printf '%s\n' "$FNNAS_DEV_SCR" > "$cert_dir/developer.crt"
+          unset FNNAS_DEV_KEY FNNAS_DEV_SCR
+          umask 022
+
+          npm run build:fpk:release -- --key "$cert_dir/developer.key" --cert "$cert_dir/developer.crt"
+          version=$(node -p "require('./package.json').version")
+          file="output/fnfarms-$version-all.fpk"
+          test -s "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: 上传至 FnFarms 同名 Release
+        env:
+          GH_TOKEN: ${{ secrets.MY_GITHUB_TOKEN }}
+          TAG_OBJECT: ${{ steps.source.outputs.tag_object }}
+          FILE: ${{ steps.package.outputs.file }}
+        run: |
+          tag=$(jq -rn --arg tag "$SOURCE_TAG" '$tag | @uri')
+          current=$(gh api "repos/$SOURCE_REPO/git/ref/tags/$tag" --jq '.object.sha')
+          if [[ "$current" != "$TAG_OBJECT" ]]; then
+            echo "::error::FnFarms 标签在构建期间发生变化，已停止发布"
+            exit 1
+          fi
+          if gh release view --repo "$SOURCE_REPO" -- "$SOURCE_TAG" >/dev/null; then
+            gh release upload --repo "$SOURCE_REPO" --clobber -- "$SOURCE_TAG" "$FILE"
+          else
+            gh release create --repo "$SOURCE_REPO" --verify-tag --generate-notes --title "$SOURCE_TAG" -- "$SOURCE_TAG" "$FILE"
+          fi

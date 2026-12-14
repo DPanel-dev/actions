@@ -86,7 +86,8 @@ jobs:
 
           npm run build:fpk:release -- --key "$cert_dir/developer.key" --cert "$cert_dir/developer.crt"
           version=$(node -p "require('./package.json').version")
-          file="output/fnfarms-$version-all.fpk"
+          app_name=$(awk -F '[[:space:]]*=[[:space:]]*' '$1 == "appname" {print $2}' fpk/manifest)
+          file="output/$app_name-$version-all.fpk"
           test -s "$file"
           echo "file=$file" >> "$GITHUB_OUTPUT"
 

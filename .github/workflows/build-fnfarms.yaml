@@ -96,10 +96,14 @@ jobs:
           umask 022
 
           npm run build:fpk:release -- --key "$cert_dir/developer.key" --cert "$cert_dir/developer.crt"
-          app_name=$(awk -F '[[:space:]]*=[[:space:]]*' '$1 == "appname" {print $2}' fpk/manifest)
-          file="output/$app_name-$FPK_VERSION-all.fpk"
-          test -s "$file"
-          echo "file=$file" >> "$GITHUB_OUTPUT"
+          # 发布文件名可以与 fnOS 的 appname 不同，只上传本版本唯一的正式包。
+          shopt -s nullglob
+          files=(output/*-"$FPK_VERSION"-all.fpk)
+          if [[ ${#files[@]} -ne 1 || ! -s "${files[0]}" ]]; then
+            echo "::error::未找到唯一的 $FPK_VERSION 版本签名 FPK"
+            exit 1
+          fi
+          echo "file=${files[0]}" >> "$GITHUB_OUTPUT"
 
       - name: 上传至 FnFarms 同名 Release
         env:

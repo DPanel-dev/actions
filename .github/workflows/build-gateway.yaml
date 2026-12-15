@@ -16,6 +16,7 @@ on:
 permissions: {}
 
 env:
+  DOCKER_IMAGE: docker.io/dpanel/gateway
   IMAGE: zpk.w7.cc/dpanel/gateway
   SOURCE_TAG: ${{ inputs.tag }}
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
@@ -99,6 +100,31 @@ jobs:
 
       - name: Install Skopeo
         run: sudo apt-get update && sudo apt-get install -y skopeo
+
+      - name: Push Gateway to Docker Hub
+        shell: bash
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          printf '%s' "$DOCKER_PASSWORD" | skopeo login --authfile "$temp/auth.json" \
+            --username "$DOCKER_USERNAME" --password-stdin "${DOCKER_IMAGE%%/*}"
+
+          IFS=, read -ra tags <<< "$IMAGE_TAGS"
+          for tag in "${tags[@]}"; do
+            hub_tag="$DOCKER_IMAGE:${tag##*:}"
+            skopeo copy --all --preserve-digests --retry-times 3 \
+              --authfile "$temp/auth.json" --digestfile "$temp/pushed.digest" \
+              "oci:$RUNNER_TEMP/gateway-oci" "docker://$hub_tag"
+            digest=$(cat "$temp/pushed.digest")
+            echo "Published $hub_tag at $digest"
+            echo "- Docker Hub: \`$hub_tag\` (\`$DOCKER_IMAGE@$digest\`)" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Push release tags via the ZPK CDN and verify at origin
         shell: bash
